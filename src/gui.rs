@@ -137,19 +137,28 @@ impl egui::Widget for Icon {
     }
 }
 
-fn config_path() -> PathBuf {
-    PathBuf::from("launcher_config.yaml")
-}
-fn load_config() -> Result<Config> {
-    let path = config_path();
-    if !path.exists() {
-        return Ok(Config::default());
+fn load_config() -> Result<(PathBuf, Config)> {
+    let cwd = std::env::current_dir()?;
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe.parent().context("无法确定启动器目录")?;
+    let project = exe_dir
+        .parent()
+        .and_then(Path::parent)
+        .filter(|dir| dir.join("Cargo.toml").is_file());
+    for dir in [Some(cwd.as_path()), Some(exe_dir), project]
+        .into_iter()
+        .flatten()
+    {
+        let path = dir.join("launcher_config.yaml");
+        if let Some(text) = crate::optional_text(&path)? {
+            let config =
+                serde_yaml::from_str(&text).with_context(|| format!("解析 {}", path.display()))?;
+            return Ok((dir.to_path_buf(), config));
+        }
     }
-    let text = fs::read_to_string(&path).with_context(|| format!("读取 {}", path.display()))?;
-    serde_yaml::from_str(&text).with_context(|| format!("解析 {}", path.display()))
+    anyhow::bail!("找不到 launcher_config.yaml，请在启动器旁或项目目录中配置游戏路径")
 }
-fn roots(config: &Config) -> (PathBuf, PathBuf, PathBuf) {
-    let base = std::env::current_dir().unwrap();
+fn roots(base: &Path, config: &Config) -> (PathBuf, PathBuf) {
     let game_path = Path::new(&config.game_exe);
     let game = if game_path.is_absolute() {
         game_path.to_path_buf()
@@ -170,7 +179,7 @@ fn roots(config: &Config) -> (PathBuf, PathBuf, PathBuf) {
             PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
                 .join("Documents/Paradox Interactive/Hearts of Iron IV")
         });
-    (base, game, user)
+    (game, user)
 }
 fn parse_load(path: &Path) -> Result<Load> {
     if !path.exists() {
@@ -182,6 +191,7 @@ fn parse_load(path: &Path) -> Result<Load> {
 }
 
 struct App {
+    base: PathBuf,
     config: Config,
     preset: Preset,
     files: Vec<PathBuf>,
@@ -208,13 +218,19 @@ enum Modal {
 
 impl App {
     fn new() -> Result<Self> {
-        let config = load_config()?;
-        let (base, game, user) = roots(&config);
+        let (base, config) = load_config()?;
+        let (game, user) = roots(&base, &config);
+        ensure!(
+            game.is_file(),
+            "找不到游戏程序 {}，请检查 launcher_config.yaml",
+            game.display()
+        );
         let mods = scan_mods(&user)?;
         let dlcs = scan_dlcs(&game.parent().unwrap().to_path_buf())?;
         let load = parse_load(&user.join("dlc_load.json"))?;
         let mut app = Self {
             preset: Preset::default(),
+            base: base.clone(),
             config,
             files: vec![],
             selected: 0,
@@ -309,7 +325,7 @@ impl App {
         Ok(())
     }
     fn rescan(&mut self) -> Result<()> {
-        let (_, game, user) = roots(&self.config);
+        let (game, user) = roots(&self.base, &self.config);
         self.mods = scan_mods(&user)?;
         self.dlcs = scan_dlcs(game.parent().unwrap())?;
         self.load = parse_load(&user.join("dlc_load.json"))?;
@@ -322,14 +338,14 @@ impl App {
     }
     fn persist(&mut self, launch: bool) -> Result<()> {
         self.collect_preset();
-        let (_, game, user) = roots(&self.config);
+        let (game, user) = roots(&self.base, &self.config);
         let chosen: Vec<String> = self.load.enabled_mods.clone();
         self.load.enabled_mods = resolve_mods(&self.mods, &chosen)?;
         let installed: HashSet<_> = self.dlcs.iter().map(|(id, _)| id.as_str()).collect();
         for id in &self.load.disabled_dlcs {
             ensure!(installed.contains(id.as_str()), "未安装 DLC {id}");
         }
-        write_load(&user, &self.load)?;
+        write_load(&user, &self.load, &self.dlcs)?;
         self.save()?;
         if launch {
             let exe = game;
@@ -503,9 +519,13 @@ impl App {
             });
             egui::ScrollArea::vertical().id_salt("dlcs").show(ui, |ui| {
                 for (id, name) in &self.dlcs {
-                    let mut enabled = !self.load.disabled_dlcs.contains(id);
+                    let locked = crate::locked_dlc(id);
+                    let mut enabled = !locked && !self.load.disabled_dlcs.contains(id);
                     ui.horizontal(|ui| {
-                        if ui.checkbox(&mut enabled, "").changed() {
+                        if ui
+                            .add_enabled(!locked, egui::Checkbox::new(&mut enabled, ""))
+                            .changed()
+                        {
                             if enabled {
                                 self.load.disabled_dlcs.retain(|x| x != id);
                             } else if !self.load.disabled_dlcs.contains(id) {
@@ -514,6 +534,9 @@ impl App {
                         }
                         ui.vertical(|ui| {
                             ui.label(RichText::new(name).strong());
+                            if locked {
+                                ui.label(RichText::new("锁定禁用").small().color(MUTED));
+                            }
                             ui.label(RichText::new(id).small().color(MUTED));
                         });
                     });
@@ -523,7 +546,7 @@ impl App {
         });
     }
     fn preset_bar(&mut self, ui: &mut egui::Ui) -> Result<()> {
-        let preset_dir = std::env::current_dir()?.join("presets");
+        let preset_dir = self.base.join("presets");
         let mut result = Ok(());
         egui::Frame::new()
             .fill(CARD)
@@ -706,7 +729,11 @@ impl eframe::App for App {
                                 ui.label(format!(
                                     "已启用 {} / {} 个模组 | {} 个 DLC",
                                     self.load.enabled_mods.len(),
-                                    self.dlcs.len() - self.load.disabled_dlcs.len(),
+                                    self.dlcs
+                                        .iter()
+                                        .filter(|(id, _)| !crate::locked_dlc(id)
+                                            && !self.load.disabled_dlcs.contains(id))
+                                        .count(),
                                     self.dlcs.len()
                                 ));
                                 ui.label(
@@ -798,6 +825,7 @@ pub fn run() -> Result<()> {
             visuals.window_fill = CARD;
             visuals.widgets.noninteractive.bg_fill = CARD;
             visuals.selection.bg_fill = BLUE;
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
             cc.egui_ctx.set_visuals(visuals);
             Ok(Box::new(App::new()?))
         }),

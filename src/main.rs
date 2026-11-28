@@ -117,7 +117,20 @@ pub fn scan_mods(root: &Path) -> Result<Vec<Mod>> {
         .collect()
 }
 
-pub fn scan_dlcs(root: &Path) -> Result<Vec<(String, String)>> {
+pub fn locked_dlc(id: &str) -> bool {
+    matches!(
+        id,
+        "dlc/dlc011_german_march_order_music_pack/dlc011.dlc"
+            | "dlc/dlc012_allied_radio_music_pack/dlc012.dlc"
+            | "dlc/dlc013_sabaton/dlc013.dlc"
+            | "dlc/dlc019_sabaton_vol2/dlc019.dlc"
+            | "dlc/dlc026_radio_pack/dlc026.dlc"
+            | "dlc/dlc030_allied_speeches_pack/dlc030.dlc"
+            | "dlc/dlc033_songs_of_the_eastern_front/dlc033.dlc"
+    )
+}
+
+fn scan_dlcs(root: &Path) -> Result<Vec<(String, String)>> {
     let mut dlcs = Vec::new();
     for dir in ["dlc", "integrated_dlc"] {
         for path in descriptor::files(&root.join(dir), "dlc", true)? {
@@ -215,7 +228,9 @@ fn show(mods: &[Mod], dlcs: &[(String, String)], load: &Load) {
     }
     println!("DLC");
     for (i, (id, name)) in dlcs.iter().enumerate() {
-        let state = if load
+        let state = if locked_dlc(id) {
+            "锁定禁用"
+        } else if load
             .disabled_dlcs
             .iter()
             .any(|path| path.replace('\\', "/") == *id)
@@ -332,14 +347,25 @@ fn main() -> Result<()> {
             }
         }
     }
-    write_load(&root, &load)?;
+    write_load(&root, &load, &dlcs)?;
     if let Some(filters) = filters {
         launch::run(&executable, &config.launch_args, &root, &filters)?;
     }
     Ok(())
 }
 
-fn write_load(root: &Path, load: &Load) -> Result<()> {
+fn write_load(root: &Path, load: &Load, dlcs: &[(String, String)]) -> Result<()> {
+    let mut load = load.clone();
+    for (id, _) in dlcs {
+        if locked_dlc(id)
+            && !load
+                .disabled_dlcs
+                .iter()
+                .any(|path| path.replace('\\', "/") == *id)
+        {
+            load.disabled_dlcs.push(id.clone());
+        }
+    }
     let dlc_file = root.join("dlc_load.json");
     let content_file = root.join("content_load.json");
     let mut content: Load = optional_text(&content_file)?.map_or_else(
