@@ -1,0 +1,9 @@
+# 复制为 launcher_config.yaml，再填写游戏路径。
+game_exe: ./hoi4.exe
+# 留空时使用 %USERPROFILE% 下的默认文档目录。
+user_data_dir: null
+launch_args: ["-debug", "-skip_account_link"]
+ignore_error_patterns: []
+# null 保留现有选择，[] 清空。
+enabled_mods: null
+disabled_dlcs: null
