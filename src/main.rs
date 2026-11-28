@@ -77,6 +77,7 @@ pub struct Mod {
     pub id: String,
     pub name: String,
     pub display_name: String,
+    pub picture: Option<String>,
     pub path: Option<String>,
     pub dependencies: Vec<String>,
 }
@@ -98,7 +99,7 @@ fn id(path: &Path, root: &Path) -> Result<String> {
 }
 
 pub fn scan_mods(root: &Path) -> Result<Vec<Mod>> {
-    descriptor::files(&root.join("mod"), "mod", false)?
+    let mods = descriptor::files(&root.join("mod"), "mod", false)?
         .into_iter()
         .map(|path| {
             let text =
@@ -110,11 +111,25 @@ pub fn scan_mods(root: &Path) -> Result<Vec<Mod>> {
                 name: data.name.to_owned(),
                 display_name: descriptor::extract_chinese_name(&path, root)?
                     .unwrap_or_else(|| data.name.to_owned()),
+                picture: data.picture.map(str::to_owned),
                 path: data.path.or(data.archive).map(str::to_owned),
                 dependencies: data.dependencies.into_iter().map(str::to_owned).collect(),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(order_by_name(mods))
+}
+
+/// 按显示名称排序（忽略大小写，同名的按路径稳定排序），仅影响列表顺序，不影响加载顺序。
+pub fn order_by_name(mut mods: Vec<Mod>) -> Vec<Mod> {
+    mods.sort_by(|a, b| {
+        let left = a.display_name.to_lowercase();
+        let right = b.display_name.to_lowercase();
+        left.cmp(&right)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    mods
 }
 
 pub fn locked_dlc(id: &str) -> bool {
@@ -144,15 +159,22 @@ fn scan_dlcs(root: &Path) -> Result<Vec<(String, String)>> {
     Ok(dlcs)
 }
 
+/// 只把已选模组按依赖关系排序（依赖在前），绝不自动加入未勾选的模组。
 pub fn resolve_mods(mods: &[Mod], selected: &[String]) -> Result<Vec<String>> {
     let by_id: HashMap<_, _> = mods.iter().map(|item| (item.id.as_str(), item)).collect();
     let mut by_name: HashMap<&str, Vec<&Mod>> = HashMap::new();
     for item in mods {
         by_name.entry(&item.name).or_default().push(item);
     }
+    let chosen: HashSet<&str> = selected
+        .iter()
+        .filter_map(|path| by_id.get(path.replace('\\', "/").as_str()))
+        .map(|item| item.id.as_str())
+        .collect();
     fn visit<'a>(
         item: &'a Mod,
         by_name: &HashMap<&str, Vec<&'a Mod>>,
+        chosen: &HashSet<&'a str>,
         active: &mut HashSet<&'a str>,
         done: &mut HashSet<&'a str>,
         order: &mut Vec<String>,
@@ -160,17 +182,15 @@ pub fn resolve_mods(mods: &[Mod], selected: &[String]) -> Result<Vec<String>> {
         if done.contains(item.id.as_str()) {
             return Ok(());
         }
-        ensure!(active.insert(&item.id), "Mod 依赖成环：{}", item.name);
+        if !active.insert(&item.id) {
+            return Ok(());
+        }
         for dependency in &item.dependencies {
-            let matches = by_name
-                .get(dependency.as_str())
-                .with_context(|| format!("{} 缺少依赖 {dependency}", item.name))?;
-            ensure!(
-                matches.len() == 1,
-                "{} 的依赖 {dependency} 对应多个 Mod",
-                item.name
-            );
-            visit(matches[0], by_name, active, done, order)?;
+            if let Some(matches) = by_name.get(dependency.as_str()) {
+                if matches.len() == 1 && chosen.contains(matches[0].id.as_str()) {
+                    visit(matches[0], by_name, chosen, active, done, order)?;
+                }
+            }
         }
         active.remove(item.id.as_str());
         done.insert(&item.id);
@@ -182,7 +202,7 @@ pub fn resolve_mods(mods: &[Mod], selected: &[String]) -> Result<Vec<String>> {
         let item = by_id
             .get(path.replace('\\', "/").as_str())
             .with_context(|| format!("未安装 Mod {path}"))?;
-        visit(item, &by_name, &mut active, &mut done, &mut order)?;
+        visit(item, &by_name, &chosen, &mut active, &mut done, &mut order)?;
     }
     Ok(order)
 }

@@ -16,6 +16,7 @@ pub struct Descriptor<'a> {
     pub name: &'a str,
     pub path: Option<&'a str>,
     pub archive: Option<&'a str>,
+    pub picture: Option<&'a str>,
     pub dependencies: Vec<&'a str>,
     pub name_zh: Option<&'a str>,
     pub chinese_name: Option<&'a str>,
@@ -45,7 +46,7 @@ impl<'a> Descriptor<'a> {
                 ensure!(
                     !matches!(
                         key,
-                        "name" | "path" | "archive" | "name_zh" | "chinese_name" | "description"
+                        "name" | "path" | "archive" | "picture" | "name_zh" | "chinese_name" | "description"
                     ),
                     "{key} 需要文本值"
                 );
@@ -72,6 +73,7 @@ impl<'a> Descriptor<'a> {
                     "name" => result.name = value,
                     "path" => result.path = Some(value),
                     "archive" => result.archive = Some(value),
+                    "picture" => result.picture = Some(value),
                     "name_zh" => result.name_zh = Some(value),
                     "chinese_name" => result.chinese_name = Some(value),
                     "description" => result.description = Some(value),

@@ -1,15 +1,17 @@
 use crate::{resolve_mods, scan_dlcs, scan_mods, write_load, Config, Load, Mod};
 use anyhow::{ensure, Context, Result};
 use eframe::egui::{
-    self, Align, Color32, FontData, FontDefinitions, FontFamily, Layout, RichText, Stroke, Vec2,
-    Widget,
+    self, Align, Color32, FontData, FontDefinitions, FontFamily, Layout, RichText, Stroke,
+    TextureHandle, Vec2, Widget,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
+    fs::{self, File},
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
+    process::Child,
     time::Instant,
 };
 
@@ -17,7 +19,15 @@ const BG: Color32 = Color32::from_rgb(24, 26, 31);
 const CARD: Color32 = Color32::from_rgb(34, 37, 44);
 const BLUE: Color32 = Color32::from_rgb(59, 130, 246);
 const GREEN: Color32 = Color32::from_rgb(16, 185, 129);
+const RED: Color32 = Color32::from_rgb(239, 68, 68);
 const MUTED: Color32 = Color32::from_rgb(148, 158, 173);
+
+struct GameSession {
+    child: Child,
+    clean_out: BufWriter<File>,
+    offset: u64,
+    filters: regex::bytes::RegexSet,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -199,6 +209,7 @@ struct App {
     mods: Vec<Mod>,
     dlcs: Vec<(String, String)>,
     load: Load,
+    mod_textures: BTreeMap<String, TextureHandle>,
     search: String,
     only_enabled: bool,
     new_name: String,
@@ -206,6 +217,7 @@ struct App {
     modal: Option<Modal>,
     debug: bool,
     skip_link: bool,
+    game: Option<GameSession>,
     status: String,
     elapsed: String,
     started: Instant,
@@ -237,6 +249,7 @@ impl App {
             mods,
             dlcs,
             load,
+            mod_textures: BTreeMap::new(),
             search: String::new(),
             only_enabled: false,
             new_name: String::new(),
@@ -244,6 +257,7 @@ impl App {
             modal: None,
             debug: true,
             skip_link: true,
+            game: None,
             status: "就绪".into(),
             elapsed: "—".into(),
             started: Instant::now(),
@@ -336,45 +350,118 @@ impl App {
         );
         Ok(())
     }
-    fn persist(&mut self, launch: bool) -> Result<()> {
-        self.collect_preset();
-        let (game, user) = roots(&self.base, &self.config);
+    fn apply_load(&mut self) -> Result<()> {
+        let (_game, user) = roots(&self.base, &self.config);
         let chosen: Vec<String> = self.load.enabled_mods.clone();
         self.load.enabled_mods = resolve_mods(&self.mods, &chosen)?;
-        let installed: HashSet<_> = self.dlcs.iter().map(|(id, _)| id.as_str()).collect();
+        let installed: HashSet<_> = self.dlcs
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
         for id in &self.load.disabled_dlcs {
             ensure!(installed.contains(id.as_str()), "未安装 DLC {id}");
         }
         write_load(&user, &self.load, &self.dlcs)?;
         self.save()?;
-        if launch {
-            let exe = game;
-            ensure!(
-                exe.metadata()?.is_file(),
-                "游戏路径不是文件：{}",
-                exe.display()
-            );
-            let mut args = self.preset.launch_args.clone();
-            if self.debug && !args.iter().any(|a| a == "-debug") {
-                args.push("-debug".into());
+        Ok(())
+    }
+    fn launch_game(&mut self) -> Result<()> {
+        let (game, user) = roots(&self.base, &self.config);
+        ensure!(
+            game.metadata()?.is_file(),
+            "游戏路径不是文件：{}",
+            game.display()
+        );
+        let mut args = self.preset.launch_args.clone();
+        if self.debug && !args.iter().any(|a| a == "-debug") {
+            args.push("-debug".into());
+        }
+        if !self.skip_link {
+            args.retain(|a| a != "-skip_account_link");
+        } else if !args.iter().any(|a| a == "-skip_account_link") {
+            args.push("-skip_account_link".into());
+        }
+        let filters = regex::bytes::RegexSet::new(&self.preset.ignore_error_patterns)?;
+        let (child, clean_out) = crate::launch::start(&game, &args, &user)?;
+        self.game = Some(GameSession {
+            child,
+            clean_out,
+            offset: 0,
+            filters,
+        });
+        self.status = "游戏启动中…".into();
+        self.elapsed = "—".into();
+        self.started = Instant::now();
+        Ok(())
+    }
+    fn stop_game(&mut self) {
+        if let Some(mut g) = self.game.take() {
+            let _ = g.child.kill();
+        }
+    }
+    fn poll_game(&mut self) {
+        if let Some(g) = self.game.as_mut() {
+            match g.child.try_wait() {
+                Ok(Some(status)) => {
+                    let user = roots(&self.base, &self.config).1;
+                    crate::launch::drain(
+                        &user.join("logs/error.log"),
+                        &mut g.clean_out,
+                        &g.filters,
+                        &mut g.offset,
+                        true,
+                    )
+                    .ok();
+                    g.clean_out.flush().ok();
+                    if status.success() {
+                        self.status = "游戏已退出".into();
+                    } else {
+                        self.status = format!("游戏异常退出：{status:#}").into();
+                    }
+                    self.game = None;
+                }
+                Ok(None) => {
+                    crate::launch::drain(
+                        &roots(&self.base, &self.config).1.join("logs/error.log"),
+                        &mut g.clean_out,
+                        &g.filters,
+                        &mut g.offset,
+                        false,
+                    )
+                    .ok();
+                    g.clean_out.flush().ok();
+                    self.status = "游戏运行中".into();
+                    self.elapsed = format!(
+                        "{:.2}s",
+                        self.started.elapsed().as_secs_f64()
+                    );
+                }
+                Err(err) => {
+                    self.status = format!("跟踪游戏失败：{err:#}");
+                    self.game = None;
+                }
             }
-            if !self.skip_link {
-                args.retain(|a| a != "-skip_account_link");
-            } else if !args.iter().any(|a| a == "-skip_account_link") {
-                args.push("-skip_account_link".into());
-            }
-            let filters = regex::bytes::RegexSet::new(&self.preset.ignore_error_patterns)?;
-            self.status = "游戏运行中".into();
-            self.elapsed = format!("{:.2}s", self.started.elapsed().as_secs_f64());
-            self.started = Instant::now();
-            let user = user.clone();
-            std::thread::Builder::new()
-                .name("hoi4-launch-and-log-cleaner".into())
-                .spawn(move || crate::launch::run(&exe, &args, &user, &filters))?;
         } else {
-            self.elapsed = format!("{:.2}s", self.started.elapsed().as_secs_f64());
-            self.started = Instant::now();
+            self.elapsed = format!(
+                "{:.2}s",
+                self.started.elapsed().as_secs_f64()
+            );
+        }
+    }
+    fn persist(&mut self, launch: bool) -> Result<()> {
+        if launch {
+            if let Some(_) = self.game {
+                ensure!(false, "游戏已运行中，先停止它");
+            }
+            self.apply_load()?;
+            self.launch_game()?;
+        } else {
+            self.apply_load()?;
             self.status = "配置已应用".into();
+            self.elapsed = format!(
+                "{:.2}s",
+                self.started.elapsed().as_secs_f64()
+            );
         }
         Ok(())
     }
@@ -438,13 +525,50 @@ impl App {
             });
         });
     }
+    fn mod_thumbnail(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        path: Option<&str>,
+        picture: Option<&str>,
+    ) -> Option<TextureHandle> {
+        if let Some(tex) = self.mod_textures.get(id) {
+            return Some(tex.clone());
+        }
+        let user = roots(&self.base, &self.config).1;
+        let mut dirs = Vec::new();
+        if let Some(p) = path {
+            let p = Path::new(p).to_path_buf();
+            if p.is_absolute() {
+                dirs.push(p);
+            } else {
+                dirs.push(user.join(p));
+            }
+        }
+        dirs.push(user.join(id));
+        for dir in dirs {
+            let file = dir.join(picture.unwrap_or("thumbnail.png"));
+            let bytes = fs::read(&file).ok()?;
+            let mut img = image::load_from_memory(&bytes).ok()?;
+            img = img.thumbnail(48, 48);
+            let buf = img.to_rgba8();
+            let color = egui::epaint::ColorImage::from_rgba_unmultiplied(
+                [buf.width() as usize, buf.height() as usize],
+                buf.as_flat_samples().as_slice(),
+            );
+            let handle = ui.ctx().load_texture(id, color, Default::default());
+            self.mod_textures.insert(id.to_string(), handle.clone());
+            return Some(handle);
+        }
+        None
+    }
     fn mod_row(&mut self, ui: &mut egui::Ui, index: usize) {
-        let item = &self.mods[index];
-        let id = item.id.clone();
-        let name = item.display_name.clone();
-        let folder = item.path.clone().unwrap_or_else(|| item.id.clone());
-        let deps = item.dependencies.clone();
+        let id = self.mods[index].id.clone();
+        let name = self.mods[index].display_name.clone();
+        let picture = self.mods[index].picture.clone();
+        let path = self.mods[index].path.clone();
         let enabled = self.load.enabled_mods.contains(&id);
+        let texture = self.mod_thumbnail(ui, &id, path.as_deref(), picture.as_deref());
         egui::Frame::new()
             .fill(Color32::from_rgb(29, 32, 39))
             .corner_radius(5.)
@@ -468,25 +592,17 @@ impl App {
                         .position(|x| x == &id)
                         .map_or("—".into(), |i| (i + 1).to_string());
                     ui.label(RichText::new(order).color(BLUE).strong());
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&name).strong().color(if enabled {
-                            Color32::WHITE
-                        } else {
-                            MUTED
-                        }));
-                        ui.label(
-                            RichText::new(format!(
-                                "{}{}",
-                                folder,
-                                if deps.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" · 依赖：{}", deps.join("、"))
-                                }
-                            ))
-                            .small()
-                            .color(MUTED),
-                        );
+                    ui.horizontal(|ui| {
+                        if let Some(tex) = texture {
+                            ui.image((tex.id(), tex.size_vec2()));
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(name).strong().color(if enabled {
+                                Color32::WHITE
+                            } else {
+                                MUTED
+                            }));
+                        });
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(pos) = self.load.enabled_mods.iter().position(|x| x == &id) {
@@ -710,6 +826,7 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_game();
         egui::TopBottomPanel::top("top")
             .exact_height(58.)
             .show(ctx, |ui| {
@@ -746,31 +863,45 @@ impl eframe::App for App {
                             ui.checkbox(&mut self.debug, "-debug 调试模式");
                             ui.checkbox(&mut self.skip_link, "-skip_account_link 跳过账号");
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let start = ui.add_sized(
-                                    [190., 42.],
-                                    egui::Button::new(
-                                        RichText::new("应用并启动游戏")
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(GREEN),
+                                if self.game.is_none() {
+                                    let start = ui.add_enabled(
+                                        true,
+                                        egui::Button::new(
+                                            RichText::new("应用并启动游戏")
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(GREEN)
+                                        .min_size(Vec2::new(190.0, 42.0)),
+                                    );
+                                    if start.clicked() {
+                                        if let Err(e) = self.persist(true) {
+                                            self.status = format!("错误：{e:#}");
+                                        }
+                                    }
+                                } else {
+                                    let stop = ui.add_enabled(
+                                        true,
+                                        egui::Button::new(
+                                            RichText::new("停止游戏")
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(RED)
+                                        .min_size(Vec2::new(190.0, 42.0)),
+                                    );
+                                    if stop.clicked() {
+                                        self.stop_game();
+                                        self.game = None;
+                                        self.status = "游戏已停止".into();
+                                    }
+                                }
+                                ui.add_enabled(
+                                    self.game.is_none(),
+                                    egui::Button::new("仅应用配置")
+                                        .fill(BLUE)
+                                        .min_size(Vec2::new(140.0, 42.0)),
                                 );
-                                if start.clicked() {
-                                    if let Err(e) = self.persist(true) {
-                                        self.status = format!("错误：{e:#}");
-                                    }
-                                }
-                                if ui
-                                    .add_sized(
-                                        [140., 42.],
-                                        egui::Button::new("仅应用配置").fill(BLUE),
-                                    )
-                                    .clicked()
-                                {
-                                    if let Err(e) = self.persist(false) {
-                                        self.status = format!("错误：{e:#}");
-                                    }
-                                }
                                 ui.add_space(8.);
                                 Icon("play").ui(ui);
                                 Icon("check").ui(ui);
