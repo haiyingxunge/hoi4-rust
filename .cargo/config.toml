@@ -1,0 +1,4 @@
+# 静态链接 MSVC 运行库（CRT），使发布的可执行文件不依赖 VCRUNTIME140.dll
+# 和 api-ms-win-crt-*.dll，在未装 VC++ 运行库的机器上也能直接运行。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
